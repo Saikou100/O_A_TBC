@@ -34,6 +34,35 @@ if (Test-Path 'Env:GITHUB_TOKEN') {
 	$GitHeaders = @{ 'Authorization' = 'Bearer ' + $Env:GITHUB_TOKEN }
 }
 
+# Expand-Archive can fail on CI runners when Windows PowerShell picks up the
+# PowerShell 7 Archive module ("Cannot find an overload for ExtractToDirectory").
+# Use the .NET Framework zip API directly instead.
+function Expand-ZipFile {
+	param(
+		[Parameter(Mandatory = $true)][string]$Path,
+		[Parameter(Mandatory = $true)][string]$Destination
+	)
+	Add-Type -AssemblyName System.IO.Compression.FileSystem
+	$zip = (Resolve-Path -LiteralPath $Path).ProviderPath
+	$dest = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Destination)
+	if (!(Test-Path -LiteralPath $dest)) { New-Item -ItemType Directory -Path $dest | Out-Null }
+	$archive = [System.IO.Compression.ZipFile]::OpenRead($zip)
+	try {
+		foreach ($entry in $archive.Entries) {
+			$target = Join-Path $dest $entry.FullName
+			if ($entry.FullName.EndsWith("/") -or $entry.FullName.EndsWith("\")) {
+				New-Item -ItemType Directory -Force -Path $target | Out-Null
+				continue
+			}
+			$parent = Split-Path -Parent $target
+			if (!(Test-Path -LiteralPath $parent)) { New-Item -ItemType Directory -Force -Path $parent | Out-Null }
+			[System.IO.Compression.ZipFileExtensions]::ExtractToFile($entry, $target, $true)
+		}
+	} finally {
+		$archive.Dispose()
+	}
+}
+
 function Invoke-WebRequestWithRetry {
 	param(
 		[Parameter(Mandatory = $true)][string]$Uri,
@@ -212,7 +241,7 @@ if (!(Test-Path L-SMASH-Works)) {
 	$lsmasReleases = Invoke-WebRequest "https://api.github.com/repos/AkarinVS/L-SMASH-Works/releases/latest" -Headers $GitHeaders -UseBasicParsing | ConvertFrom-Json
 	$lsmasUrl = "https://github.com/AkarinVS/L-SMASH-Works/releases/download/" + $lsmasReleases.tag_name + "/release-x86_64-cachedir-cwd.zip"
 	Invoke-WebRequestWithRetry -Uri $lsmasUrl -OutFile release-x86_64-cachedir-cwd.zip
-	Expand-Archive -LiteralPath release-x86_64-cachedir-cwd.zip -DestinationPath L-SMASH-Works
+	Expand-ZipFile -Path release-x86_64-cachedir-cwd.zip -Destination L-SMASH-Works
 	Remove-Item release-x86_64-cachedir-cwd.zip
 }
 
@@ -270,7 +299,7 @@ if (!(Test-Path VC_redist)) {
 if (!(Test-Path XAudio2_redist)) {
 	New-Item -ItemType Directory XAudio2_redist
 	Invoke-WebRequestWithRetry -Uri "https://www.nuget.org/api/v2/package/Microsoft.XAudio2.Redist/1.2.11" -OutFile XAudio2Redist.zip
-	Expand-Archive -LiteralPath XAudio2Redist.zip -DestinationPath XAudio2_redist
+	Expand-ZipFile -Path XAudio2Redist.zip -Destination XAudio2_redist
 	Remove-Item XAudio2Redist.zip
 }
 
