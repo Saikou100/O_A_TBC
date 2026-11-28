@@ -152,13 +152,28 @@ void SubsTextEditCtrl::UpdateRightToLeft() {
 	// Scintilla only lays out bidirectional text (correct Arabic/Hebrew caret
 	// movement, selection and mixed-direction ordering) on its DirectWrite
 	// surface. 2709 = SCI_SETBIDIRECTIONAL, 2 = SC_BIDIRECTIONAL_R2L.
-	if (OPT_GET("Subtitle/Right To Left")->GetBool()) {
+	const bool rtl = OPT_GET("Subtitle/Right To Left")->GetBool();
+	if (rtl) {
 		SetTechnology(wxSTC_TECHNOLOGY_DIRECTWRITE);
 		SendMsg(2709, 2);
 	}
 	else {
 		SendMsg(2709, 0);
 		SetTechnology(wxSTC_TECHNOLOGY_DEFAULT);
+	}
+
+	// In a right-to-left line the next character is on the left, so the
+	// arrow keys are swapped to move the caret in the direction pressed.
+	struct ArrowCommands { int modifiers; int left; int right; };
+	static const ArrowCommands arrow_commands[] = {
+		{ wxSTC_KEYMOD_NORM, wxSTC_CMD_CHARLEFT, wxSTC_CMD_CHARRIGHT },
+		{ wxSTC_KEYMOD_SHIFT, wxSTC_CMD_CHARLEFTEXTEND, wxSTC_CMD_CHARRIGHTEXTEND },
+		{ wxSTC_KEYMOD_CTRL, wxSTC_CMD_WORDLEFT, wxSTC_CMD_WORDRIGHT },
+		{ wxSTC_KEYMOD_CTRL | wxSTC_KEYMOD_SHIFT, wxSTC_CMD_WORDLEFTEXTEND, wxSTC_CMD_WORDRIGHTEXTEND },
+	};
+	for (auto const& cmds : arrow_commands) {
+		CmdKeyAssign(wxSTC_KEY_LEFT, cmds.modifiers, rtl ? cmds.right : cmds.left);
+		CmdKeyAssign(wxSTC_KEY_RIGHT, cmds.modifiers, rtl ? cmds.left : cmds.right);
 	}
 #endif
 }

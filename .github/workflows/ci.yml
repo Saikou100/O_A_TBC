@@ -551,7 +551,11 @@ jobs:
         run: |
           foreach ($f in @('build/meson-logs/meson-log.txt', 'build/installer-step.log', 'build/portable-step.log')) {
             if (Test-Path $f) {
-              $tail = (Get-Content $f -Tail 60) -join "`n"
+              # Error lines first (annotations are truncated), then the last few lines.
+              $errors = @(Select-String -Path $f -Pattern 'error|exception|failed|cannot|not found|throw' -CaseSensitive:$false |
+                Where-Object { $_.Line -notmatch 'Failed to guess install tag|Parsing \[' } |
+                Select-Object -Last 25 | ForEach-Object { $_.Line })
+              $tail = (@($errors) + @('----- last lines -----') + @(Get-Content $f -Tail 12)) -join "`n"
               $tail = $tail.Replace('%', '%25').Replace("`r", '%0D').Replace("`n", '%0A')
               Write-Output "::error title=$f::$tail"
             }

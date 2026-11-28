@@ -1,8 +1,35 @@
 diff --git a/src/stc/PlatWX.cpp b/src/stc/PlatWX.cpp
-index d3394cf..7cbb50d 100644
+index d3394cf..0a0c19e 100644
 --- a/src/stc/PlatWX.cpp
 +++ b/src/stc/PlatWX.cpp
-@@ -1609,9 +1609,280 @@ void SurfaceD2D::Copy(PRectangle rc, Point from, Surface& surfaceSource)
+@@ -1070,6 +1070,10 @@ public:
+     virtual void SetUnicodeMode(bool unicodeMode_) override;
+     virtual void SetDBCSMode(int codePage) override;
+     virtual void SetBidiR2L(bool bidiR2L_) override;
++    virtual bool SupportsScreenLineText() const noexcept override { return true; }
++    virtual bool DrawScreenLineText(const IScreenLine* screenLine, XYPOSITION x,
++                                    XYPOSITION ybase,
++                                    const std::vector<ScreenLineTextRun>& runs) override;
+ 
+     // helpers
+     void SetFont(Font &font_);
+@@ -1084,6 +1088,7 @@ private:
+     SurfaceD2D &operator=(const SurfaceD2D &);
+ 
+     bool m_unicodeMode;
++    bool m_bidiR2L;
+     int m_x, m_y;
+     int m_logPixelsY;
+ 
+@@ -1115,6 +1120,7 @@ SurfaceD2D::SurfaceD2D()
+ 
+     m_ownRenderTarget = false;
+     m_clipsActive = 0;
++    m_bidiR2L = false;
+ 
+     m_yAscent = 2;
+     m_yDescent = 1;
+@@ -1609,9 +1615,368 @@ void SurfaceD2D::Copy(PRectangle rc, Point from, Surface& surfaceSource)
      }
  }
  
@@ -87,13 +114,17 @@ index d3394cf..7cbb50d 100644
 +class wxSTCScreenLineLayout : public IScreenLineLayout
 +{
 +public:
-+    explicit wxSTCScreenLineLayout(const IScreenLine* screenLine);
++    wxSTCScreenLineLayout(const IScreenLine* screenLine, bool r2l);
 +    wxSTCScreenLineLayout(const wxSTCScreenLineLayout&) = delete;
 +    wxSTCScreenLineLayout& operator=(const wxSTCScreenLineLayout&) = delete;
 +
 +    size_t PositionFromX(XYPOSITION xDistance, bool charPosition) override;
 +    XYPOSITION XFromPosition(size_t caretPosition) override;
 +    std::vector<Interval> FindRangeIntervals(size_t start, size_t end) override;
++
++    // Draw the whole line with per-run colours.
++    bool Draw(ID2D1RenderTarget* rt, D2D1_POINT_2F origin,
++              const std::vector<ScreenLineTextRun>& runs, ID2D1Brush* defaultBrush);
 +
 +private:
 +    void FillTextLayoutFormats(const IScreenLine* screenLine);
@@ -103,13 +134,25 @@ index d3394cf..7cbb50d 100644
 +    }
 +
 +    wxCOMPtr<IDWriteTextLayout> m_textLayout;
++    bool m_r2l = false;
++    FLOAT m_maxWidth = 0.0f;
 +    std::string m_text;
 +    std::wstring m_buffer;
 +    std::vector<wxSTCBlobInline> m_blobs;
 +};
 +
-+wxSTCScreenLineLayout::wxSTCScreenLineLayout(const IScreenLine* screenLine)
++wxSTCScreenLineLayout::wxSTCScreenLineLayout(const IScreenLine* screenLine, bool r2l)
++    : m_r2l(r2l)
 +{
++    if ( screenLine )
++    {
++        // Right-to-left lines are aligned to the right edge; keep a little
++        // room so the last glyph is not clipped by the text start offset.
++        m_maxWidth = static_cast<FLOAT>(screenLine->Width());
++        if ( m_r2l && m_maxWidth > 8.0f )
++            m_maxWidth -= 4.0f;
++    }
++
 +    if ( !screenLine || !screenLine->Length() )
 +        return;
 +
@@ -127,12 +170,20 @@ index d3394cf..7cbb50d 100644
 +    IDWriteTextLayout* layout = nullptr;
 +    const HRESULT hr = factory->CreateTextLayout(m_buffer.c_str(),
 +        static_cast<UINT32>(m_buffer.length()), format,
-+        static_cast<FLOAT>(screenLine->Width()),
++        m_maxWidth,
 +        static_cast<FLOAT>(screenLine->Height()), &layout);
 +    if ( FAILED(hr) || !layout )
 +        return;
 +    m_textLayout.reset(layout);
 +    layout->Release(); // reset() took its own reference
++
++    if ( m_r2l )
++    {
++        // Right-to-left paragraph: text starts at the right edge and neutral
++        // characters such as punctuation follow the right-to-left direction.
++        m_textLayout->SetReadingDirection(DWRITE_READING_DIRECTION_RIGHT_TO_LEFT);
++        m_textLayout->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
++    }
 +
 +    FillTextLayoutFormats(screenLine);
 +}
@@ -230,7 +281,7 @@ index d3394cf..7cbb50d 100644
 +XYPOSITION wxSTCScreenLineLayout::XFromPosition(size_t caretPosition)
 +{
 +    if ( !m_textLayout )
-+        return 0.0;
++        return m_r2l ? m_maxWidth : 0.0;  // empty right-to-left line: caret on the right
 +
 +    FLOAT x = 0.0f, y = 0.0f;
 +    DWRITE_HIT_TEST_METRICS caretMetrics {};
@@ -277,14 +328,89 @@ index d3394cf..7cbb50d 100644
 +    return ret;
 +}
 +
++bool wxSTCScreenLineLayout::Draw(ID2D1RenderTarget* rt, D2D1_POINT_2F origin,
++                                 const std::vector<ScreenLineTextRun>& runs,
++                                 ID2D1Brush* defaultBrush)
++{
++    if ( !m_textLayout || !rt || !defaultBrush )
++        return false;
++
++    // Keep the brushes alive until the layout has been drawn.
++    std::vector<wxCOMPtr<ID2D1SolidColorBrush>> brushes;
++    brushes.reserve(runs.size());
++    for ( const ScreenLineTextRun& run : runs )
++    {
++        const size_t end = std::min(run.end, m_text.length());
++        if ( run.start >= end )
++            continue;
++
++        D2D1_COLOR_F col;
++        col.r = run.fore.GetRed() / 255.0f;
++        col.g = run.fore.GetGreen() / 255.0f;
++        col.b = run.fore.GetBlue() / 255.0f;
++        col.a = 1.0f;
++        ID2D1SolidColorBrush* brush = nullptr;
++        if ( FAILED(rt->CreateSolidColorBrush(col, &brush)) || !brush )
++            continue;
++        brushes.push_back(wxCOMPtr<ID2D1SolidColorBrush>(brush));
++        brush->Release(); // the wxCOMPtr holds its own reference
++
++        const UINT32 start16 = static_cast<UINT32>(GetPositionInLayout(run.start));
++        const UINT32 end16 = static_cast<UINT32>(GetPositionInLayout(end));
++        if ( end16 > start16 )
++        {
++            const DWRITE_TEXT_RANGE range = { start16, end16 - start16 };
++            m_textLayout->SetDrawingEffect(brushes.back().get(), range);
++        }
++    }
++
++    rt->DrawTextLayout(origin, m_textLayout, defaultBrush, D2D1_DRAW_TEXT_OPTIONS_NONE);
++    return true;
++}
++
 +} // anonymous namespace
 +
 +std::unique_ptr<IScreenLineLayout> SurfaceD2D::Layout(const IScreenLine* screenLine)
 +{
-+    return std::make_unique<wxSTCScreenLineLayout>(screenLine);
++    return std::make_unique<wxSTCScreenLineLayout>(screenLine, m_bidiR2L);
++}
++
++bool SurfaceD2D::DrawScreenLineText(const IScreenLine* screenLine, XYPOSITION x,
++                                    XYPOSITION ybase,
++                                    const std::vector<ScreenLineTextRun>& runs)
++{
++    if ( !Initialised() || !screenLine || !screenLine->Length() || runs.empty() )
++        return false;
++
++    const Font* font = screenLine->FontOfPosition(0);
++    if ( !font || !font->GetID() )
++        return false;
++
++    // Selects the text format, antialiasing mode and ascent, exactly as the
++    // segment-by-segment text drawing does.
++    SetFont(const_cast<Font&>(*font));
++    D2DPenColour(runs.front().fore);
++    if ( !m_pSolidBrush.get() )
++        return false;
++
++    wxSTCScreenLineLayout layout(screenLine, m_bidiR2L);
++    const D2D1_POINT_2F origin = { static_cast<FLOAT>(x),
++                                   static_cast<FLOAT>(ybase - m_yAscent) };
++    return layout.Draw(m_pRenderTarget, origin, runs, m_pSolidBrush);
  }
  
  void SurfaceD2D::DrawTextNoClip(PRectangle rc, Font &font_, XYPOSITION ybase,
+@@ -1828,8 +2193,9 @@ void SurfaceD2D::SetDBCSMode(int WXUNUSED(codePage_))
+ {
+ }
+ 
+-void SurfaceD2D::SetBidiR2L(bool WXUNUSED(bidiR2L_))
++void SurfaceD2D::SetBidiR2L(bool bidiR2L_)
+ {
++    m_bidiR2L = bidiR2L_;
+ }
+ 
+ void SurfaceD2D::SetFont(Font &font_)
 diff --git a/src/stc/ScintillaWX.cpp b/src/stc/ScintillaWX.cpp
 index 1395c06..fa620d8 100644
 --- a/src/stc/ScintillaWX.cpp

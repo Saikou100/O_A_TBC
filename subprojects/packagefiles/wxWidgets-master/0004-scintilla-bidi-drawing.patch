@@ -1,0 +1,160 @@
+diff --git a/src/stc/scintilla/include/Platform.h b/src/stc/scintilla/include/Platform.h
+index 06d73d6..4d6c0d4 100644
+--- a/src/stc/scintilla/include/Platform.h
++++ b/src/stc/scintilla/include/Platform.h
+@@ -363,6 +363,14 @@ public:
+ 	virtual std::vector<Interval> FindRangeIntervals(size_t start, size_t end) = 0;
+ };
+ 
++/// A run of a screen line drawn in one colour; byte offsets are relative to
++/// the start of the screen line. Used by Surface::DrawScreenLineText.
++struct ScreenLineTextRun {
++	size_t start;
++	size_t end;
++	ColourDesired fore;
++};
++
+ /**
+  * A surface abstracts a place to draw.
+  */
+@@ -419,6 +427,14 @@ public:
+ 	virtual void SetUnicodeMode(bool unicodeMode_)=0;
+ 	virtual void SetDBCSMode(int codePage)=0;
+ 	virtual void SetBidiR2L(bool bidiR2L_)=0;
++
++	// Bidirectional text: draw a whole screen line through the same layout
++	// used for caret, hit testing and selection, so what is drawn matches
++	// where the caret and selection are. Platforms that cannot do this keep
++	// the default and the line is drawn segment by segment.
++	virtual bool SupportsScreenLineText() const noexcept { return false; }
++	virtual bool DrawScreenLineText(const IScreenLine *, XYPOSITION, XYPOSITION,
++		const std::vector<ScreenLineTextRun> &) { return false; }
+ };
+ 
+ /**
+diff --git a/src/stc/scintilla/src/EditView.cxx b/src/stc/scintilla/src/EditView.cxx
+index c631d7b..b4322dc 100644
+--- a/src/stc/scintilla/src/EditView.cxx
++++ b/src/stc/scintilla/src/EditView.cxx
+@@ -654,7 +654,8 @@ Point EditView::LocationFromPosition(Surface *surface, const EditModel &model, S
+ 			const int caretPosition = posInLine - ll->LineStart(subLine);
+ 
+ 			// Get the point from current position
+-			const ScreenLine screenLine(ll, subLine, vs, rcClient.right, tabWidthMinimumPixels);
++			// Same width as the drawn text area so right-to-left layouts line up.
++			const ScreenLine screenLine(ll, subLine, vs, rcClient.right - vs.rightMarginWidth, tabWidthMinimumPixels);
+ 			std::unique_ptr<IScreenLineLayout> slLayout = surface->Layout(&screenLine);
+ 			pt.x = slLayout->XFromPosition(caretPosition);
+ 
+@@ -724,7 +725,8 @@ SelectionPosition EditView::SPositionFromLocation(Surface *surface, const EditMo
+ 				// Fill the line bidi data
+ 				UpdateBidiData(model, vs, ll);
+ 
+-				const ScreenLine screenLine(ll, subLine, vs, rcClient.right, tabWidthMinimumPixels);
++				// Same width as the drawn text area so right-to-left layouts line up.
++				const ScreenLine screenLine(ll, subLine, vs, rcClient.right - vs.rightMarginWidth, tabWidthMinimumPixels);
+ 				std::unique_ptr<IScreenLineLayout> slLayout = surface->Layout(&screenLine);
+ 				positionInLine = slLayout->PositionFromX(static_cast<XYPOSITION>(pt.x), charPosition) +
+ 					rangeSubLine.start;
+@@ -1101,7 +1103,7 @@ static void DrawIndicator(int indicNum, Sci::Position startPos, Sci::Position en
+ 		rcLine.top + vsDraw.maxAscent + 3);
+ 
+ 	if (bidiEnabled) {
+-		ScreenLine screenLine(ll, subLine, vsDraw, rcLine.right - xStart, tabWidthMinimumPixels);
++		ScreenLine screenLine(ll, subLine, vsDraw, rcLine.right, tabWidthMinimumPixels);
+ 		const Range lineRange = ll->SubLineRange(subLine, LineLayout::Scope::visibleOnly);
+ 
+ 		std::unique_ptr<IScreenLineLayout> slLayout = surface->Layout(&screenLine);
+@@ -1651,6 +1653,11 @@ void EditView::DrawBackground(Surface *surface, const EditModel &model, const Vi
+ 
+ 	const bool drawWhitespaceBackground = vsDraw.WhitespaceBackgroundDrawn() && !background.isSet;
+ 
++	// With bidirectional text the logical (left to right) segment positions do
++	// not match where characters are displayed, so the selection is painted
++	// from the screen line layout after the plain backgrounds.
++	const bool bidiSelection = model.BidirectionalEnabled();
++
+ 	// Background drawing loop
+ 	while (bfBack.More()) {
+ 
+@@ -1670,7 +1677,7 @@ void EditView::DrawBackground(Surface *surface, const EditModel &model, const Vi
+ 			if (rcSegment.right > rcLine.right)
+ 				rcSegment.right = rcLine.right;
+ 
+-			const int inSelection = hideSelection ? 0 : model.sel.CharacterInSelection(iDoc);
++			const int inSelection = (hideSelection || bidiSelection) ? 0 : model.sel.CharacterInSelection(iDoc);
+ 			const bool inHotspot = (ll->hotspot.Valid()) && ll->hotspot.ContainsCharacter(iDoc);
+ 			ColourDesired textBack = TextBackground(model, vsDraw, ll, background, inSelection,
+ 				inHotspot, ll->styles[i], i);
+@@ -1708,6 +1715,30 @@ void EditView::DrawBackground(Surface *surface, const EditModel &model, const Vi
+ 			break;
+ 		}
+ 	}
++
++	if (bidiSelection && !hideSelection && vsDraw.selColours.back.isSet) {
++		const SelectionSegment lineSegment(SelectionPosition(posLineStart + lineRange.start),
++			SelectionPosition(posLineStart + lineRange.end));
++		const ScreenLine screenLine(ll, subLine, vsDraw, rcLine.right, tabWidthMinimumPixels);
++		std::unique_ptr<IScreenLineLayout> slLayout;
++		for (size_t r = 0; r < model.sel.Count(); r++) {
++			const int alpha = (r == model.sel.Main()) ? vsDraw.selAlpha : vsDraw.selAdditionalAlpha;
++			if (alpha != SC_ALPHA_NOALPHA)
++				continue;	// Translucent selections already use the layout
++			const SelectionSegment portion = model.sel.Range(r).Intersect(lineSegment);
++			if (portion.Empty())
++				continue;
++			if (!slLayout)
++				slLayout = surface->Layout(&screenLine);
++			const int selectionStart = static_cast<int>(portion.start.Position() - posLineStart - lineRange.start);
++			const int selectionEnd = static_cast<int>(portion.end.Position() - posLineStart - lineRange.start);
++			const ColourDesired selectionBack = SelectionBackground(vsDraw, r == model.sel.Main(), model.primarySelection);
++			for (const Interval &interval : slLayout->FindRangeIntervals(selectionStart, selectionEnd)) {
++				const PRectangle rcSelection(interval.left + xStart, rcLine.top, interval.right + xStart, rcLine.bottom);
++				surface->FillRectangle(rcSelection, selectionBack);
++			}
++		}
++	}
+ }
+ 
+ static void DrawEdgeLine(Surface *surface, const ViewStyle &vsDraw, const LineLayout *ll, PRectangle rcLine,
+@@ -1863,6 +1894,13 @@ void EditView::DrawForeground(Surface *surface, const EditModel &model, const Vi
+ 	// Does not take margin into account but not significant
+ 	const int xStartVisible = static_cast<int>(subLineStart)-xStart;
+ 
++	// With bidirectional text, segments are only used to work out colours and
++	// the whole screen line is drawn at once through the platform layout, so
++	// that word order and positions match caret, selection and hit testing.
++	const bool bidiDraw = model.BidirectionalEnabled() && (phasesDraw != phasesOne) &&
++		surface->SupportsScreenLineText();
++	std::vector<ScreenLineTextRun> bidiRuns;
++
+ 	// Foreground drawing loop
+ 	BreakFinder bfFore(ll, &model.sel, lineRange, posLineStart, xStartVisible,
+ 		(((phasesDraw == phasesOne) && selBackDrawn) || vsDraw.selColours.fore.isSet), model.pdoc, &model.reprs, &vsDraw);
+@@ -1972,7 +2010,12 @@ void EditView::DrawForeground(Surface *surface, const EditModel &model, const Vi
+ 			} else {
+ 				// Normal text display
+ 				if (vsDraw.styles[styleMain].visible) {
+-					if (phasesDraw != phasesOne) {
++					if (bidiDraw) {
++						bidiRuns.push_back(ScreenLineTextRun{
++							static_cast<size_t>(ts.start - lineRange.start),
++							static_cast<size_t>(ts.end() - lineRange.start),
++							textFore});
++					} else if (phasesDraw != phasesOne) {
+ 						surface->DrawTextTransparent(rcSegment, textFont,
+ 							rcSegment.top + vsDraw.maxAscent, &ll->chars[ts.start],
+ 							static_cast<int>(i - ts.start + 1), textFore);
+@@ -2044,6 +2087,12 @@ void EditView::DrawForeground(Surface *surface, const EditModel &model, const Vi
+ 			break;
+ 		}
+ 	}
++
++	if (bidiDraw && !bidiRuns.empty()) {
++		const ScreenLine screenLine(ll, subLine, vsDraw, rcLine.right, tabWidthMinimumPixels);
++		surface->DrawScreenLineText(&screenLine, static_cast<XYPOSITION>(xStart),
++			rcLine.top + vsDraw.maxAscent, bidiRuns);
++	}
+ }
+ 
+ void EditView::DrawIndentGuidesOverEmpty(Surface *surface, const EditModel &model, const ViewStyle &vsDraw, const LineLayout *ll,
