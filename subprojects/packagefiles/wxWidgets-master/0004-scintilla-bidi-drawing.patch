@@ -33,7 +33,7 @@ index 06d73d6..4d6c0d4 100644
  
  /**
 diff --git a/src/stc/scintilla/src/EditView.cxx b/src/stc/scintilla/src/EditView.cxx
-index c631d7b..b4322dc 100644
+index c631d7b..b1f81e6 100644
 --- a/src/stc/scintilla/src/EditView.cxx
 +++ b/src/stc/scintilla/src/EditView.cxx
 @@ -654,7 +654,8 @@ Point EditView::LocationFromPosition(Surface *surface, const EditModel &model, S
@@ -65,33 +65,17 @@ index c631d7b..b4322dc 100644
  		const Range lineRange = ll->SubLineRange(subLine, LineLayout::Scope::visibleOnly);
  
  		std::unique_ptr<IScreenLineLayout> slLayout = surface->Layout(&screenLine);
-@@ -1651,6 +1653,11 @@ void EditView::DrawBackground(Surface *surface, const EditModel &model, const Vi
- 
- 	const bool drawWhitespaceBackground = vsDraw.WhitespaceBackgroundDrawn() && !background.isSet;
- 
-+	// With bidirectional text the logical (left to right) segment positions do
-+	// not match where characters are displayed, so the selection is painted
-+	// from the screen line layout after the plain backgrounds.
-+	const bool bidiSelection = model.BidirectionalEnabled();
-+
- 	// Background drawing loop
- 	while (bfBack.More()) {
- 
-@@ -1670,7 +1677,7 @@ void EditView::DrawBackground(Surface *surface, const EditModel &model, const Vi
- 			if (rcSegment.right > rcLine.right)
- 				rcSegment.right = rcLine.right;
- 
--			const int inSelection = hideSelection ? 0 : model.sel.CharacterInSelection(iDoc);
-+			const int inSelection = (hideSelection || bidiSelection) ? 0 : model.sel.CharacterInSelection(iDoc);
- 			const bool inHotspot = (ll->hotspot.Valid()) && ll->hotspot.ContainsCharacter(iDoc);
- 			ColourDesired textBack = TextBackground(model, vsDraw, ll, background, inSelection,
- 				inHotspot, ll->styles[i], i);
-@@ -1708,6 +1715,30 @@ void EditView::DrawBackground(Surface *surface, const EditModel &model, const Vi
- 			break;
- 		}
+@@ -1637,6 +1639,37 @@ static void DrawWrapIndentAndMarker(Surface *surface, const ViewStyle &vsDraw, c
  	}
-+
-+	if (bidiSelection && !hideSelection && vsDraw.selColours.back.isSet) {
+ }
+ 
++// Opaque selection for bidirectional lines, painted from the screen line layout.
++// Called after DrawEOL since the end of line fill uses logical positions and
++// would otherwise cover selected right-to-left text.
++static void DrawBidiSelectionBack(Surface *surface, const EditModel &model, const ViewStyle &vsDraw,
++	const LineLayout *ll, PRectangle rcLine, Range lineRange, Sci::Position posLineStart, int xStart,
++	int subLine, int tabWidthMinimumPixels) {
++	if (vsDraw.selColours.back.isSet) {
 +		const SelectionSegment lineSegment(SelectionPosition(posLineStart + lineRange.start),
 +			SelectionPosition(posLineStart + lineRange.end));
 +		const ScreenLine screenLine(ll, subLine, vsDraw, rcLine.right, tabWidthMinimumPixels);
@@ -114,10 +98,33 @@ index c631d7b..b4322dc 100644
 +			}
 +		}
 +	}
- }
++}
++
+ void EditView::DrawBackground(Surface *surface, const EditModel &model, const ViewStyle &vsDraw, const LineLayout *ll,
+ 	PRectangle rcLine, Range lineRange, Sci::Position posLineStart, int xStart,
+ 	int subLine, ColourOptional background) const {
+@@ -1651,6 +1684,11 @@ void EditView::DrawBackground(Surface *surface, const EditModel &model, const Vi
  
- static void DrawEdgeLine(Surface *surface, const ViewStyle &vsDraw, const LineLayout *ll, PRectangle rcLine,
-@@ -1863,6 +1894,13 @@ void EditView::DrawForeground(Surface *surface, const EditModel &model, const Vi
+ 	const bool drawWhitespaceBackground = vsDraw.WhitespaceBackgroundDrawn() && !background.isSet;
+ 
++	// With bidirectional text the logical (left to right) segment positions do
++	// not match where characters are displayed, so the selection is painted
++	// from the screen line layout by DrawBidiSelectionBack after DrawEOL.
++	const bool bidiSelection = model.BidirectionalEnabled();
++
+ 	// Background drawing loop
+ 	while (bfBack.More()) {
+ 
+@@ -1670,7 +1708,7 @@ void EditView::DrawBackground(Surface *surface, const EditModel &model, const Vi
+ 			if (rcSegment.right > rcLine.right)
+ 				rcSegment.right = rcLine.right;
+ 
+-			const int inSelection = hideSelection ? 0 : model.sel.CharacterInSelection(iDoc);
++			const int inSelection = (hideSelection || bidiSelection) ? 0 : model.sel.CharacterInSelection(iDoc);
+ 			const bool inHotspot = (ll->hotspot.Valid()) && ll->hotspot.ContainsCharacter(iDoc);
+ 			ColourDesired textBack = TextBackground(model, vsDraw, ll, background, inSelection,
+ 				inHotspot, ll->styles[i], i);
+@@ -1863,6 +1901,13 @@ void EditView::DrawForeground(Surface *surface, const EditModel &model, const Vi
  	// Does not take margin into account but not significant
  	const int xStartVisible = static_cast<int>(subLineStart)-xStart;
  
@@ -131,7 +138,7 @@ index c631d7b..b4322dc 100644
  	// Foreground drawing loop
  	BreakFinder bfFore(ll, &model.sel, lineRange, posLineStart, xStartVisible,
  		(((phasesDraw == phasesOne) && selBackDrawn) || vsDraw.selColours.fore.isSet), model.pdoc, &model.reprs, &vsDraw);
-@@ -1972,7 +2010,12 @@ void EditView::DrawForeground(Surface *surface, const EditModel &model, const Vi
+@@ -1972,7 +2017,12 @@ void EditView::DrawForeground(Surface *surface, const EditModel &model, const Vi
  			} else {
  				// Normal text display
  				if (vsDraw.styles[styleMain].visible) {
@@ -145,7 +152,7 @@ index c631d7b..b4322dc 100644
  						surface->DrawTextTransparent(rcSegment, textFont,
  							rcSegment.top + vsDraw.maxAscent, &ll->chars[ts.start],
  							static_cast<int>(i - ts.start + 1), textFore);
-@@ -2044,6 +2087,12 @@ void EditView::DrawForeground(Surface *surface, const EditModel &model, const Vi
+@@ -2044,6 +2094,12 @@ void EditView::DrawForeground(Surface *surface, const EditModel &model, const Vi
  			break;
  		}
  	}
@@ -158,3 +165,13 @@ index c631d7b..b4322dc 100644
  }
  
  void EditView::DrawIndentGuidesOverEmpty(Surface *surface, const EditModel &model, const ViewStyle &vsDraw, const LineLayout *ll,
+@@ -2133,6 +2189,9 @@ void EditView::DrawLine(Surface *surface, const EditModel &model, const ViewStyl
+ 			phase = static_cast<DrawPhase>(phase & ~drawBack);	// Remove drawBack to not draw again in DrawFoldDisplayText
+ 			DrawEOL(surface, model, vsDraw, ll, rcLine, line, lineRange.end,
+ 				xStart, subLine, subLineStart, background);
++			if (model.BidirectionalEnabled() && !hideSelection)
++				DrawBidiSelectionBack(surface, model, vsDraw, ll, rcLine, lineRange, posLineStart,
++					xStart, subLine, tabWidthMinimumPixels);
+ 			if (vsDraw.IsLineFrameOpaque(model.caret.active, ll->containsCaret))
+ 				DrawCaretLineFramed(surface, vsDraw, ll, rcLine, subLine);
+ 		}
